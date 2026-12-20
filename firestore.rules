@@ -1,0 +1,149 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- helpers ----------
+    function signedIn() { return request.auth != null; }
+    // A "full" user signed in with Google or email. Guests (anonymous sign-in) are NOT full users.
+    function fullUser() { return signedIn() && request.auth.token.firebase.sign_in_provider != 'anonymous'; }
+    function isOwner(uid) { return signedIn() && request.auth.uid == uid; }
+    function isAdmin() { return signedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)); }
+    function hasAcct() { return exists(/databases/$(database)/documents/accounts/$(request.auth.uid)); }
+    function acct() { return get(/databases/$(database)/documents/accounts/$(request.auth.uid)).data; }
+    function banned() { return hasAcct() && acct().get('banned', false) == true; }
+    function muted() { return hasAcct() && acct().get('muted', false) == true; }
+    function feedbackMuted() { return hasAcct() && acct().get('feedbackMuted', false) == true; }
+    function canPost() { return fullUser() && !banned() && !muted(); }
+    function canVote() { return fullUser() && !banned(); }
+
+    // FIRST ADMIN: create the document  admins/<your-account-id>  by hand in the Firebase console
+    // (Firestore > Start collection "admins" > Document ID = the Account ID shown in the app). Then use the Admin panel.
+    match /admins/{uid} {
+      allow read: if isOwner(uid) || isAdmin();
+      allow create, update: if isAdmin();
+      allow delete: if isAdmin() && request.auth.uid != uid;
+    }
+
+    // ---------- public profile ----------
+    match /users/{uid} {
+      allow read: if signedIn();
+      allow create: if isAdmin() || (isOwner(uid) && fullUser() && !request.resource.data.keys().hasAny(['specialist', 'specialties']));
+      allow update: if isAdmin() ||
+        (isOwner(uid) && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['specialist', 'specialties']));
+      allow delete: if isOwner(uid) || isAdmin();
+
+      // Private cloud data: only the account owner can read or write it
+      match /private/{doc} { allow read, write: if isOwner(uid); }
+      match /reps/{id}    { allow read, write: if isOwner(uid); }
+      match /chats/{id}   { allow read, write: if isOwner(uid); }
+
+      // Inbox: admins write, the owner reads / marks read / deletes
+      match /messages/{mid} {
+        allow create: if isAdmin();
+        allow read, delete: if isOwner(uid) || isAdmin();
+        allow update: if isOwner(uid) && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read']);
+      }
+    }
+
+    // ---------- private account record (email, moderation flags) ----------
+    match /accounts/{uid} {
+      allow read: if isOwner(uid) || isAdmin();
+      allow create: if isAdmin() || (isOwner(uid) && fullUser() && !request.resource.data.keys().hasAny(['banned', 'banReason', 'muted', 'feedbackMuted']));
+      allow update: if isAdmin() ||
+        (isOwner(uid) && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['banned', 'banReason', 'muted', 'feedbackMuted']) &&
+          request.resource.data.get('usernameChanges', 0) >= resource.data.get('usernameChanges', 0));
+      allow delete: if isOwner(uid) || isAdmin();
+    }
+
+    // Username claims (one document per lower-case name = guaranteed uniqueness)
+    match /usernames/{name} {
+      allow read: if signedIn();
+      allow create: if name == name.lower() && ((fullUser() && request.resource.data.uid == request.auth.uid) || isAdmin());
+      allow update: if isAdmin() || (signedIn() && resource.data.uid == request.auth.uid);
+      allow delete: if isAdmin() || (signedIn() && resource.data.uid == request.auth.uid);
+    }
+    match /username_requests/{uid} {
+      allow create, update: if isAdmin() || (isOwner(uid) && fullUser() && request.resource.data.status == 'pending');
+      allow read, delete: if isOwner(uid) || isAdmin();
+    }
+
+    // ---------- community repertoires ----------
+    match /public_reps/{repId} {
+      allow read: if true;
+      allow create: if canPost() &&
+        request.resource.data.ownerUid == request.auth.uid &&
+        request.resource.data.likeCount == 0 && request.resource.data.dislikeCount == 0 &&
+        request.resource.data.commentCount == 0 && request.resource.data.reviewCount == 0 &&
+        request.resource.data.ratingSum == 0 && request.resource.data.views == 0 &&
+        request.resource.data.downloads == 0 && request.resource.data.hidden == false &&
+        request.resource.data.featured == false;
+      allow update: if isAdmin() ||
+        (isOwner(resource.data.ownerUid) && canPost() && request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['name', 'description', 'nodeCount', 'updatedAt', 'ownerName', 'ownerSpecialist', 'specialties', 'family', 'opening', 'eco'])) ||
+        (signedIn() && request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['likeCount', 'dislikeCount', 'views', 'downloads', 'commentCount', 'reviewCount', 'ratingSum']) &&
+          (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['views', 'downloads']) || fullUser()) &&
+          (request.resource.data.get('likeCount', 0) - resource.data.get('likeCount', 0)) in [-1, 0, 1] &&
+          (request.resource.data.get('dislikeCount', 0) - resource.data.get('dislikeCount', 0)) in [-1, 0, 1] &&
+          (request.resource.data.get('views', 0) - resource.data.get('views', 0)) in [0, 1] &&
+          (request.resource.data.get('downloads', 0) - resource.data.get('downloads', 0)) in [0, 1] &&
+          (request.resource.data.get('commentCount', 0) - resource.data.get('commentCount', 0)) in [-1, 0, 1] &&
+          (request.resource.data.get('reviewCount', 0) - resource.data.get('reviewCount', 0)) in [-1, 0, 1] &&
+          (request.resource.data.get('ratingSum', 0) - resource.data.get('ratingSum', 0)) >= -5 &&
+          (request.resource.data.get('ratingSum', 0) - resource.data.get('ratingSum', 0)) <= 5);
+      allow delete: if isAdmin() || isOwner(resource.data.ownerUid);
+
+      match /tree/{doc} {
+        allow read: if true;
+        allow create, update: if isAdmin() || (canPost() && getAfter(/databases/$(database)/documents/public_reps/$(repId)).data.ownerUid == request.auth.uid);
+        allow delete: if isAdmin() || (signedIn() && get(/databases/$(database)/documents/public_reps/$(repId)).data.ownerUid == request.auth.uid);
+      }
+      // One like/dislike per person (v = 1 or -1)
+      match /votes/{voteUid} {
+        allow read: if signedIn();
+        allow create, update: if isOwner(voteUid) && canVote() && request.resource.data.v in [1, -1];
+        allow delete: if isOwner(voteUid) || isAdmin() || (signedIn() && get(/databases/$(database)/documents/public_reps/$(repId)).data.ownerUid == request.auth.uid);
+      }
+      // One review per person (rating 1-5, optional text)
+      match /reviews/{reviewUid} {
+        allow read: if true;
+        allow create, update: if isOwner(reviewUid) && canPost() && request.resource.data.uid == request.auth.uid &&
+          request.resource.data.rating in [1, 2, 3, 4, 5] && request.resource.data.text.size() <= 600;
+        allow delete: if isAdmin() || isOwner(reviewUid) || (signedIn() && get(/databases/$(database)/documents/public_reps/$(repId)).data.ownerUid == request.auth.uid);
+      }
+      match /comments/{cid} {
+        allow read: if true;
+        allow create: if canPost() && request.resource.data.uid == request.auth.uid &&
+          request.resource.data.text is string && request.resource.data.text.size() <= 500;
+        allow delete: if isAdmin() || isOwner(resource.data.uid) ||
+          (signedIn() && get(/databases/$(database)/documents/public_reps/$(repId)).data.ownerUid == request.auth.uid);
+      }
+    }
+
+    // ---------- moderation inbox ----------
+    match /reports/{id} {
+      allow create: if fullUser() && !banned() && request.resource.data.reporterUid == request.auth.uid &&
+        request.resource.data.status == 'open' && request.resource.data.details.size() <= 1000;
+      allow read, update, delete: if isAdmin();
+    }
+    match /feedback/{id} {
+      allow create: if fullUser() && !banned() && !feedbackMuted() && request.resource.data.uid == request.auth.uid &&
+        request.resource.data.text.size() <= 2000;
+      allow read, update, delete: if isAdmin();
+    }
+    match /specialist_requests/{uid} {
+      allow create, update: if isAdmin() || (isOwner(uid) && canPost() && request.resource.data.status == 'pending');
+      allow read, delete: if isOwner(uid) || isAdmin();
+    }
+    match /broadcasts/{id} {
+      allow read: if signedIn();
+      allow write: if isAdmin();
+    }
+
+    // App-wide settings. config/app is public (announcement, blocked words); config/voice needs a signed-in user.
+    match /config/{doc} {
+      allow read: if doc == 'app' || signedIn();
+      allow write: if isAdmin();
+    }
+  }
+}

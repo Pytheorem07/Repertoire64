@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://pytheorem07.github.io/Repertoire64/sitemap.xml
