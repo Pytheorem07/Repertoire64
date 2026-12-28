@@ -140,10 +140,16 @@ service cloud.firestore {
       allow write: if isAdmin();
     }
 
-    // App-wide settings. config/app is public (announcement, blocked words); config/voice needs a signed-in user.
+    // App-wide settings. config/app is public (announcement, blocked words, recommended AI model, voice list).
+    // Every other config document is admin-only.
     match /config/{doc} {
-      allow read: if doc == 'app' || signedIn();
+      allow read: if doc == 'app' || isAdmin();
       allow write: if isAdmin();
+    }
+
+    // Lets admins count repertoires across all users (collection-group query); nobody else
+    match /{path=**}/reps/{repDocId} {
+      allow read: if isAdmin();
     }
   }
 }
